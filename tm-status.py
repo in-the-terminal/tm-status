@@ -103,7 +103,6 @@ class LogStreamer:
             max_entries: Maximum number of log entries to keep in buffer
         """
         self.entries: deque = deque(maxlen=max_entries)
-        self.process: Optional[subprocess.Popen] = None
         self.thread: Optional[threading.Thread] = None
         self.running = False
         self.has_access = True
@@ -131,43 +130,59 @@ class LogStreamer:
         self.thread.start()
 
     def stop(self):
-        """Stop the log stream."""
+        """Stop the log polling."""
         self.running = False
-        if self.process:
-            self.process.terminate()
-            self.process = None
         if self.thread:
-            self.thread.join(timeout=2)
+            self.thread.join(timeout=6)  # Allow time for poll loop to exit
             self.thread = None
 
     def _stream_logs(self):
-        """Background thread that streams logs using /usr/bin/log."""
-        try:
-            # Use full path to avoid zsh builtin conflicts
-            self.process = subprocess.Popen(
-                [
-                    '/usr/bin/log', 'stream',
-                    '--predicate', 'process == "backupd"',
-                    '--info',
-                    '--style', 'syslog'
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True
-            )
+        """
+        Background thread that polls logs using /usr/bin/log show.
 
-            for line in iter(self.process.stdout.readline, ''):
+        Note: We use 'log show' instead of 'log stream' because CopyProgress
+        entries are not streamed in real-time - they're only visible via
+        'log show' after being written to persistent storage.
+        """
+        last_seen_timestamp = None
+
+        while self.running:
+            try:
+                # Poll recent logs (last 30 seconds to catch updates)
+                result = subprocess.run(
+                    [
+                        '/usr/bin/log', 'show',
+                        '--predicate', 'process == "backupd"',
+                        '--info',
+                        '--last', '30s',
+                        '--style', 'syslog'
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10
+                )
+
+                if result.returncode == 0 and result.stdout:
+                    for line in result.stdout.split('\n'):
+                        if not self.running:
+                            break
+                        self._process_line(line)
+
+            except subprocess.TimeoutExpired:
+                pass
+            except Exception as e:
+                self.has_access = False
+                self.entries.append({
+                    'timestamp': datetime.now(),
+                    'message': f'Log access error: {e}',
+                    'type': 'error'
+                })
+
+            # Poll every 5 seconds
+            for _ in range(5):
                 if not self.running:
                     break
-                self._process_line(line)
-
-        except Exception as e:
-            self.has_access = False
-            self.entries.append({
-                'timestamp': datetime.now(),
-                'message': f'Log access error: {e}',
-                'type': 'error'
-            })
+                time.sleep(1)
 
     def _process_line(self, line: str):
         """
