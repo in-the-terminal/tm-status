@@ -9,6 +9,10 @@ Usage:
     tm-status stop     - Stop the current backup
 
 Last Updated On: 2025-12-06
+
+Note: Progress percentage is Apple's weighted calculation, not a simple
+bytes/total ratio. It factors in file count, metadata operations, and
+other internal metrics for a more accurate estimate.
 """
 
 import argparse
@@ -198,12 +202,13 @@ def create_dashboard(
         files_done = progress.get('files', 0)
         files_total = progress.get('totalFiles', 0)
         percent = progress.get('Percent', 0) * 100
+        time_remaining = progress.get('TimeRemaining', 0)
 
-        # Progress bar
+        # Progress bar (Apple's weighted percentage)
         content.add_row("Progress", create_progress_bar(percent))
 
-        # Bytes progress
-        bytes_text = f"{format_bytes(bytes_done)} / {format_bytes(bytes_total)}"
+        # Bytes copied (informational, not the basis for percentage)
+        bytes_text = f"{format_bytes(bytes_done)} copied of {format_bytes(bytes_total)}"
         content.add_row("Data", f"[white]{bytes_text}[/white]")
 
         # Files progress
@@ -212,15 +217,18 @@ def create_dashboard(
 
         content.add_row("", "")  # Spacer
 
-        # Speed
+        # Speed (our calculation)
         if speed > 0:
             speed_text = f"{format_bytes(int(speed))}/s"
             content.add_row("Speed", f"[bold green]{speed_text}[/bold green]")
         else:
             content.add_row("Speed", "[dim]Calculating...[/dim]")
 
-        # ETA
-        if eta_seconds > 0 and eta_seconds < 86400 * 7:  # Less than 7 days
+        # ETA (prefer Apple's TimeRemaining, fall back to our calculation)
+        if time_remaining > 0:
+            eta_text = format_duration(time_remaining)
+            content.add_row("ETA", f"[cyan]{eta_text}[/cyan]")
+        elif eta_seconds > 0 and eta_seconds < 86400 * 7:  # Less than 7 days
             eta_text = format_duration(eta_seconds)
             content.add_row("ETA", f"[cyan]{eta_text}[/cyan]")
         elif running:
