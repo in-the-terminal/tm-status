@@ -4,9 +4,11 @@ Time Machine Status Monitor
 A terminal-based dashboard for monitoring Time Machine backups.
 
 Usage:
-    tm-status          - Monitor backup status
-    tm-status start    - Start a backup and monitor
-    tm-status stop     - Stop the current backup
+    tm-status              - Monitor backup status
+    tm-status start        - Start a backup and monitor
+    tm-status stop         - Stop the current backup
+    tm-status --verbose    - Show log stream alongside dashboard
+    tm-status --logs-only  - Show only the log stream
 
 Last Updated On: 2025-12-06
 
@@ -16,12 +18,15 @@ other internal metrics for a more accurate estimate.
 """
 
 import argparse
+import re
 import subprocess
 import plistlib
+import threading
 import time
 import sys
+from collections import deque
 from datetime import datetime, timedelta
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 from rich.console import Console
 from rich.live import Live
@@ -67,6 +72,169 @@ def get_destination_info() -> Optional[Dict[str, Any]]:
     except (subprocess.TimeoutExpired, plistlib.InvalidFileException):
         pass
     return None
+
+
+class LogStreamer:
+    """
+    Streams Time Machine logs from macOS unified logging system.
+    Runs in a background thread and collects log entries.
+    """
+
+    # Patterns to extract meaningful info from log messages
+    PATTERNS = {
+        'starting': re.compile(r'Starting (automatic|manual) backup'),
+        'destination': re.compile(r'Backing up to.*: (.+)'),
+        'copied': re.compile(r'Copied (\d+(?:\.\d+)?)\s*(\w+) of (\d+(?:\.\d+)?)\s*(\w+)'),
+        'percent': re.compile(r'(\d+(?:\.\d+)?)\s*%\s*complete'),
+        'completed': re.compile(r'Backup completed successfully'),
+        'failed': re.compile(r'Backup failed|error', re.IGNORECASE),
+        'thinning': re.compile(r'thinning', re.IGNORECASE),
+        'phase': re.compile(r'(Preparing|Copying|Finishing|Cleaning|Thinning)', re.IGNORECASE),
+    }
+
+    def __init__(self, max_entries: int = 50):
+        """
+        Initialize the log streamer.
+
+        Args:
+            max_entries: Maximum number of log entries to keep in buffer
+        """
+        self.entries: deque = deque(maxlen=max_entries)
+        self.process: Optional[subprocess.Popen] = None
+        self.thread: Optional[threading.Thread] = None
+        self.running = False
+        self.has_access = True  # Assume access until proven otherwise
+
+    def start(self):
+        """Start streaming logs in background thread."""
+        if self.running:
+            return
+
+        self.running = True
+        self.thread = threading.Thread(target=self._stream_logs, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        """Stop the log stream."""
+        self.running = False
+        if self.process:
+            self.process.terminate()
+            self.process = None
+        if self.thread:
+            self.thread.join(timeout=2)
+            self.thread = None
+
+    def _stream_logs(self):
+        """Background thread that streams logs."""
+        try:
+            self.process = subprocess.Popen(
+                [
+                    'log', 'stream',
+                    '--predicate', 'subsystem == "com.apple.TimeMachine"',
+                    '--info',
+                    '--style', 'syslog'
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True
+            )
+
+            for line in iter(self.process.stdout.readline, ''):
+                if not self.running:
+                    break
+                line = line.strip()
+                if line:
+                    self.entries.append(self._parse_log_line(line))
+
+        except Exception as e:
+            self.has_access = False
+            self.entries.append({
+                'timestamp': datetime.now(),
+                'message': f'Log access error: {e}',
+                'type': 'error'
+            })
+
+    def _parse_log_line(self, line: str) -> Dict[str, Any]:
+        """
+        Parse a log line and extract structured information.
+
+        Args:
+            line: Raw log line from unified logging
+
+        Returns:
+            Dictionary with timestamp, message, and type
+        """
+        entry = {
+            'raw': line,
+            'timestamp': datetime.now(),
+            'message': line,
+            'type': 'info'
+        }
+
+        # Try to extract timestamp from log line
+        # Format: 2025-12-06 10:15:23.456 ...
+        ts_match = re.match(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', line)
+        if ts_match:
+            try:
+                entry['timestamp'] = datetime.strptime(ts_match.group(1), '%Y-%m-%d %H:%M:%S')
+            except ValueError:
+                pass
+
+        # Classify the log entry
+        for pattern_name, pattern in self.PATTERNS.items():
+            if pattern.search(line):
+                entry['type'] = pattern_name
+                break
+
+        return entry
+
+    def get_recent_entries(self, count: int = 10) -> List[Dict[str, Any]]:
+        """
+        Get the most recent log entries.
+
+        Args:
+            count: Number of entries to return
+
+        Returns:
+            List of log entry dictionaries
+        """
+        return list(self.entries)[-count:]
+
+    def get_formatted_entries(self, count: int = 10) -> List[str]:
+        """
+        Get formatted log entries for display.
+
+        Args:
+            count: Number of entries to return
+
+        Returns:
+            List of formatted strings
+        """
+        entries = self.get_recent_entries(count)
+        formatted = []
+
+        for entry in entries:
+            ts = entry['timestamp'].strftime('%H:%M:%S')
+            msg = entry.get('message', entry.get('raw', ''))
+
+            # Truncate long messages
+            if len(msg) > 80:
+                msg = msg[:77] + '...'
+
+            # Color based on type
+            type_colors = {
+                'starting': 'green',
+                'completed': 'bold green',
+                'failed': 'bold red',
+                'error': 'red',
+                'thinning': 'yellow',
+                'copied': 'cyan',
+            }
+            color = type_colors.get(entry['type'], 'dim')
+
+            formatted.append(f"[dim]{ts}[/dim] [{color}]{msg}[/{color}]")
+
+        return formatted
 
 
 def format_bytes(bytes_val: int) -> str:
@@ -260,6 +428,66 @@ def create_dashboard(
     )
 
 
+def create_log_panel(log_streamer: LogStreamer, max_lines: int = 15) -> Panel:
+    """
+    Create a panel showing recent Time Machine log entries.
+
+    Args:
+        log_streamer: The LogStreamer instance to get entries from
+        max_lines: Maximum number of log lines to display
+
+    Returns:
+        Rich Panel containing formatted log entries
+    """
+    entries = log_streamer.get_formatted_entries(max_lines)
+
+    if not entries:
+        if not log_streamer.has_access:
+            content = Text(
+                "Log access denied. Terminal needs Full Disk Access.\n"
+                "System Preferences > Privacy & Security > Full Disk Access",
+                style="yellow"
+            )
+        else:
+            content = Text("Waiting for Time Machine log events...", style="dim")
+    else:
+        content = Text()
+        for i, entry in enumerate(entries):
+            content.append_text(Text.from_markup(entry))
+            if i < len(entries) - 1:
+                content.append("\n")
+
+    return Panel(
+        content,
+        title="[bold magenta]📋 Time Machine Logs[/bold magenta]",
+        subtitle="[dim]Live streaming[/dim]",
+        box=box.ROUNDED,
+        padding=(0, 1)
+    )
+
+
+def create_combined_display(
+    dashboard: Panel,
+    log_panel: Panel
+) -> Layout:
+    """
+    Create a combined display with dashboard and log panel.
+
+    Args:
+        dashboard: The main dashboard panel
+        log_panel: The log stream panel
+
+    Returns:
+        Layout combining both panels
+    """
+    layout = Layout()
+    layout.split_column(
+        Layout(dashboard, name="dashboard", size=20),
+        Layout(log_panel, name="logs")
+    )
+    return layout
+
+
 def start_backup() -> bool:
     """
     Start a Time Machine backup.
@@ -299,9 +527,11 @@ def parse_args():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='''
 Examples:
-    tm-status          Monitor backup status
-    tm-status start    Start a backup and monitor progress
-    tm-status stop     Stop the current backup
+    tm-status              Monitor backup status
+    tm-status start        Start a backup and monitor progress
+    tm-status stop         Stop the current backup
+    tm-status --verbose    Show log stream alongside dashboard
+    tm-status --logs-only  Show only the log stream
         '''
     )
     parser.add_argument(
@@ -309,6 +539,16 @@ Examples:
         nargs='?',
         choices=['start', 'stop'],
         help='Optional command: start or stop a backup'
+    )
+    parser.add_argument(
+        '-v', '--verbose',
+        action='store_true',
+        help='Show Time Machine log stream alongside the dashboard'
+    )
+    parser.add_argument(
+        '--logs-only',
+        action='store_true',
+        help='Show only the Time Machine log stream (no dashboard)'
     )
     return parser.parse_args()
 
@@ -352,7 +592,24 @@ def main():
     start_time = None
     was_running = False
 
-    console.print("[bold blue]Starting Time Machine Monitor...[/bold blue]\n")
+    # Initialize log streamer if verbose or logs-only mode
+    log_streamer = None
+    if args.verbose or args.logs_only:
+        log_streamer = LogStreamer()
+        log_streamer.start()
+
+    # Determine display mode
+    if args.logs_only:
+        mode_text = "Log Stream"
+    elif args.verbose:
+        mode_text = "Dashboard + Logs"
+    else:
+        mode_text = "Dashboard"
+
+    console.print(f"[bold blue]Starting Time Machine Monitor ({mode_text})...[/bold blue]\n")
+
+    if args.verbose or args.logs_only:
+        console.print("[dim]Note: Log streaming requires Full Disk Access for Terminal.[/dim]\n")
 
     try:
         with Live(console=console, refresh_per_second=1, screen=False) as live:
@@ -394,14 +651,28 @@ def main():
                     if bytes_remaining > 0:
                         eta_seconds = bytes_remaining / speed
 
-                # Create and display dashboard
-                dashboard = create_dashboard(status, dest_info, speed, eta_seconds, start_time)
-                live.update(dashboard)
+                # Create display based on mode
+                if args.logs_only:
+                    # Show only log panel
+                    display = create_log_panel(log_streamer, max_lines=30)
+                elif args.verbose:
+                    # Show dashboard and log panel combined
+                    dashboard = create_dashboard(status, dest_info, speed, eta_seconds, start_time)
+                    log_panel = create_log_panel(log_streamer, max_lines=10)
+                    display = create_combined_display(dashboard, log_panel)
+                else:
+                    # Standard dashboard only
+                    display = create_dashboard(status, dest_info, speed, eta_seconds, start_time)
 
+                live.update(display)
                 time.sleep(1)
 
     except KeyboardInterrupt:
         console.print("\n[dim]Monitor stopped.[/dim]")
+    finally:
+        # Clean up log streamer
+        if log_streamer:
+            log_streamer.stop()
         sys.exit(0)
 
 
