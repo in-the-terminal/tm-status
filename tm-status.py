@@ -82,11 +82,15 @@ class LogStreamer:
     """
 
     # Patterns for CopyProgress log parsing
+    # Note: Speed/items can be "-" when still calculating, so we use optional groups
     PROGRESS_PATTERN = re.compile(
-        r'Progress:\s*(\d+)%\s*done,\s*[\d.]+%/h,\s*([\d.]+)\s*(\w+)/s,\s*avg:\s*([\d.]+)\s*(\w+)/s'
+        r'Progress:\s*(\d+)%\s*done,\s*[-\d.]+%/h,\s*([\d.]+|-)\s*(\w+)?/s,\s*avg:\s*([\d.]+)\s*(\w+)/s'
     )
-    ITEMS_PATTERN = re.compile(r'([\d.]+)\s*items/s,\s*avg:\s*([\d.]+)\s*items/s')
-    CURRENT_FILE_PATTERN = re.compile(r'Current:.*?-\s*(.+)$')
+    ITEMS_PATTERN = re.compile(r'([\d.]+|-)\s*items/s,\s*avg:\s*([\d.]+)\s*items/s')
+    # Current file can appear in two formats:
+    # 1. Current: "path/to/file"  (frequent updates)
+    # 2. Current: Zero KB/(l:10 MB,p:10 MB) - /full/path  (in progress blocks)
+    CURRENT_FILE_PATTERN = re.compile(r'Current:\s*(?:"([^"]+)"|.*?-\s*(.+))$', re.MULTILINE)
     COPIED_PATTERN = re.compile(r'Copied:\s*(\d+)\s*\(l:([\d.]+)\s*(\w+)\s*p:([\d.]+)\s*(\w+)\)')
     THINNING_PATTERN = re.compile(r'thinning', re.IGNORECASE)
     LOCK_STATE_PATTERN = re.compile(r'LockState.*Changed from.*to.*"(\w+)"')
@@ -200,6 +204,15 @@ class LogStreamer:
         if 'connection invalid' in line or 'activating connection' in line:
             return
 
+        # Check for standalone Current: lines to update current file
+        if 'Current:' in line:
+            file_match = self.CURRENT_FILE_PATTERN.search(line)
+            if file_match:
+                new_file = (file_match.group(1) or file_match.group(2) or '').strip()
+                if new_file:
+                    self.current_file = new_file
+                    self.last_update = datetime.now()
+
         entry = self._parse_log_line(line)
         if entry:
             self.entries.append(entry)
@@ -216,23 +229,32 @@ class LogStreamer:
         # Extract progress and speed
         progress_match = self.PROGRESS_PATTERN.search(block)
         if progress_match:
-            speed = float(progress_match.group(2))
-            speed_unit = progress_match.group(3)
-            avg_speed = float(progress_match.group(4))
-            avg_unit = progress_match.group(5)
-            self.current_speed_mbps = self._normalize_to_mb(speed, speed_unit)
-            self.avg_speed_mbps = self._normalize_to_mb(avg_speed, avg_unit)
+            speed_str = progress_match.group(2)
+            speed_unit = progress_match.group(3) or 'MB'
+            avg_speed_str = progress_match.group(4)
+            avg_unit = progress_match.group(5) or 'MB'
+            # Handle "-" when still calculating
+            if speed_str and speed_str != '-':
+                self.current_speed_mbps = self._normalize_to_mb(float(speed_str), speed_unit)
+            if avg_speed_str and avg_speed_str != '-':
+                self.avg_speed_mbps = self._normalize_to_mb(float(avg_speed_str), avg_unit)
 
         # Extract items/sec
         items_match = self.ITEMS_PATTERN.search(block)
         if items_match:
-            self.items_per_sec = float(items_match.group(1))
-            self.avg_items_per_sec = float(items_match.group(2))
+            items_str = items_match.group(1)
+            avg_items_str = items_match.group(2)
+            # Handle "-" when still calculating
+            if items_str and items_str != '-':
+                self.items_per_sec = float(items_str)
+            if avg_items_str and avg_items_str != '-':
+                self.avg_items_per_sec = float(avg_items_str)
 
-        # Extract current file
+        # Extract current file (handles both quoted and path formats)
         file_match = self.CURRENT_FILE_PATTERN.search(block)
         if file_match:
-            self.current_file = file_match.group(1).strip()
+            # Group 1 is quoted path, group 2 is full path after dash
+            self.current_file = (file_match.group(1) or file_match.group(2) or '').strip()
 
         # Extract copied count
         copied_match = self.COPIED_PATTERN.search(block)
