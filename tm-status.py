@@ -78,19 +78,18 @@ class LogStreamer:
     """
     Streams Time Machine logs from macOS unified logging system.
     Runs in a background thread and collects log entries.
+    Extracts metrics from CopyProgress logs to supplement tmutil status.
     """
 
-    # Patterns to extract meaningful info from log messages
-    PATTERNS = {
-        'starting': re.compile(r'Starting (automatic|manual) backup'),
-        'destination': re.compile(r'Backing up to.*: (.+)'),
-        'copied': re.compile(r'Copied (\d+(?:\.\d+)?)\s*(\w+) of (\d+(?:\.\d+)?)\s*(\w+)'),
-        'percent': re.compile(r'(\d+(?:\.\d+)?)\s*%\s*complete'),
-        'completed': re.compile(r'Backup completed successfully'),
-        'failed': re.compile(r'Backup failed|error', re.IGNORECASE),
-        'thinning': re.compile(r'thinning', re.IGNORECASE),
-        'phase': re.compile(r'(Preparing|Copying|Finishing|Cleaning|Thinning)', re.IGNORECASE),
-    }
+    # Patterns for CopyProgress log parsing
+    PROGRESS_PATTERN = re.compile(
+        r'Progress:\s*(\d+)%\s*done,\s*[\d.]+%/h,\s*([\d.]+)\s*(\w+)/s,\s*avg:\s*([\d.]+)\s*(\w+)/s'
+    )
+    ITEMS_PATTERN = re.compile(r'([\d.]+)\s*items/s,\s*avg:\s*([\d.]+)\s*items/s')
+    CURRENT_FILE_PATTERN = re.compile(r'Current:.*?-\s*(.+)$')
+    COPIED_PATTERN = re.compile(r'Copied:\s*(\d+)\s*\(l:([\d.]+)\s*(\w+)\s*p:([\d.]+)\s*(\w+)\)')
+    THINNING_PATTERN = re.compile(r'thinning', re.IGNORECASE)
+    LOCK_STATE_PATTERN = re.compile(r'LockState.*Changed from.*to.*"(\w+)"')
 
     def __init__(self, max_entries: int = 50):
         """
@@ -103,7 +102,20 @@ class LogStreamer:
         self.process: Optional[subprocess.Popen] = None
         self.thread: Optional[threading.Thread] = None
         self.running = False
-        self.has_access = True  # Assume access until proven otherwise
+        self.has_access = True
+        self._buffer = ""  # Buffer for multiline log entries
+
+        # Extracted metrics from logs (thread-safe via GIL for simple reads)
+        self.current_file: Optional[str] = None
+        self.current_speed_mbps: float = 0.0
+        self.avg_speed_mbps: float = 0.0
+        self.items_per_sec: float = 0.0
+        self.avg_items_per_sec: float = 0.0
+        self.copied_count: int = 0
+        self.copied_logical_bytes: int = 0
+        self.copied_physical_bytes: int = 0
+        self.last_update: Optional[datetime] = None
+        self.is_thinning: bool = False
 
     def start(self):
         """Start streaming logs in background thread."""
@@ -125,12 +137,13 @@ class LogStreamer:
             self.thread = None
 
     def _stream_logs(self):
-        """Background thread that streams logs."""
+        """Background thread that streams logs using /usr/bin/log."""
         try:
+            # Use full path to avoid zsh builtin conflicts
             self.process = subprocess.Popen(
                 [
-                    'log', 'stream',
-                    '--predicate', 'subsystem == "com.apple.TimeMachine"',
+                    '/usr/bin/log', 'stream',
+                    '--predicate', 'process == "backupd"',
                     '--info',
                     '--style', 'syslog'
                 ],
@@ -142,9 +155,7 @@ class LogStreamer:
             for line in iter(self.process.stdout.readline, ''):
                 if not self.running:
                     break
-                line = line.strip()
-                if line:
-                    self.entries.append(self._parse_log_line(line))
+                self._process_line(line)
 
         except Exception as e:
             self.has_access = False
@@ -154,7 +165,121 @@ class LogStreamer:
                 'type': 'error'
             })
 
-    def _parse_log_line(self, line: str) -> Dict[str, Any]:
+    def _process_line(self, line: str):
+        """
+        Process a log line, handling multiline CopyProgress entries.
+
+        Args:
+            line: Raw log line from unified logging
+        """
+        line = line.rstrip()
+        if not line:
+            return
+
+        # CopyProgress logs are multiline - buffer them
+        if 'CopyProgress' in line:
+            self._buffer = line
+            return
+        elif self._buffer:
+            # Continue buffering until we hit a new timestamp line
+            if re.match(r'\d{4}-\d{2}-\d{2}', line):
+                # Process the complete buffer
+                self._parse_copy_progress(self._buffer)
+                self._buffer = ""
+                # Process this new line too
+                self._process_single_line(line)
+            else:
+                # Append to buffer (multiline continuation)
+                self._buffer += "\n" + line
+        else:
+            self._process_single_line(line)
+
+    def _process_single_line(self, line: str):
+        """Process a single log line."""
+        # Skip noisy XPC messages
+        if 'connection invalid' in line or 'activating connection' in line:
+            return
+
+        entry = self._parse_log_line(line)
+        if entry:
+            self.entries.append(entry)
+
+    def _parse_copy_progress(self, block: str):
+        """
+        Parse a CopyProgress log block and extract metrics.
+
+        Args:
+            block: Complete multiline CopyProgress log entry
+        """
+        self.last_update = datetime.now()
+
+        # Extract progress and speed
+        progress_match = self.PROGRESS_PATTERN.search(block)
+        if progress_match:
+            speed = float(progress_match.group(2))
+            speed_unit = progress_match.group(3)
+            avg_speed = float(progress_match.group(4))
+            avg_unit = progress_match.group(5)
+            self.current_speed_mbps = self._normalize_to_mb(speed, speed_unit)
+            self.avg_speed_mbps = self._normalize_to_mb(avg_speed, avg_unit)
+
+        # Extract items/sec
+        items_match = self.ITEMS_PATTERN.search(block)
+        if items_match:
+            self.items_per_sec = float(items_match.group(1))
+            self.avg_items_per_sec = float(items_match.group(2))
+
+        # Extract current file
+        file_match = self.CURRENT_FILE_PATTERN.search(block)
+        if file_match:
+            self.current_file = file_match.group(1).strip()
+
+        # Extract copied count
+        copied_match = self.COPIED_PATTERN.search(block)
+        if copied_match:
+            self.copied_count = int(copied_match.group(1))
+            logical = float(copied_match.group(2))
+            logical_unit = copied_match.group(3)
+            physical = float(copied_match.group(4))
+            physical_unit = copied_match.group(5)
+            self.copied_logical_bytes = self._normalize_to_bytes(logical, logical_unit)
+            self.copied_physical_bytes = self._normalize_to_bytes(physical, physical_unit)
+
+        # Add summarized entry to log display
+        summary = f"Progress update: {self.current_speed_mbps:.1f} MB/s, {self.items_per_sec:.0f} items/s"
+        self.entries.append({
+            'timestamp': self.last_update,
+            'message': summary,
+            'type': 'progress',
+            'raw': block[:200]
+        })
+
+    def _normalize_to_mb(self, value: float, unit: str) -> float:
+        """Convert speed value to MB/s."""
+        unit = unit.upper()
+        if unit in ('KB', 'K'):
+            return value / 1024
+        elif unit in ('GB', 'G'):
+            return value * 1024
+        elif unit in ('MB', 'M'):
+            return value
+        elif unit in ('B', 'BYTES'):
+            return value / (1024 * 1024)
+        return value
+
+    def _normalize_to_bytes(self, value: float, unit: str) -> int:
+        """Convert size value to bytes."""
+        unit = unit.upper()
+        multipliers = {
+            'B': 1, 'BYTES': 1,
+            'KB': 1024, 'K': 1024,
+            'MB': 1024**2, 'M': 1024**2,
+            'GB': 1024**3, 'G': 1024**3,
+            'TB': 1024**4, 'T': 1024**4,
+        }
+        return int(value * multipliers.get(unit, 1))
+
+    def _parse_log_line(self, line: str) -> Optional[Dict[str, Any]]:
         """
         Parse a log line and extract structured information.
 
@@ -162,7 +287,7 @@ class LogStreamer:
             line: Raw log line from unified logging
 
         Returns:
-            Dictionary with timestamp, message, and type
+            Dictionary with timestamp, message, and type, or None to skip
         """
         entry = {
             'raw': line,
@@ -172,7 +297,6 @@ class LogStreamer:
         }
 
         # Try to extract timestamp from log line
-        # Format: 2025-12-06 10:15:23.456 ...
         ts_match = re.match(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})', line)
         if ts_match:
             try:
@@ -180,13 +304,44 @@ class LogStreamer:
             except ValueError:
                 pass
 
-        # Classify the log entry
-        for pattern_name, pattern in self.PATTERNS.items():
-            if pattern.search(line):
-                entry['type'] = pattern_name
-                break
+        # Classify and extract data
+        if self.THINNING_PATTERN.search(line):
+            entry['type'] = 'thinning'
+            self.is_thinning = True
+        elif 'Backup completed' in line:
+            entry['type'] = 'completed'
+        elif 'error' in line.lower() or 'failed' in line.lower():
+            entry['type'] = 'error'
+        elif self.LOCK_STATE_PATTERN.search(line):
+            entry['type'] = 'lock_state'
+
+        # Clean up message for display
+        # Remove timestamp prefix for cleaner display
+        msg = re.sub(r'^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+[-+]\d+\s+\S+\s+\S+:\s*', '', line)
+        msg = re.sub(r'\(TimeMachine\)\s*\[[\w.:]+\]\s*', '', msg)
+        entry['message'] = msg.strip()
 
         return entry
+
+    def get_metrics(self) -> Dict[str, Any]:
+        """
+        Get current metrics extracted from logs.
+
+        Returns:
+            Dictionary with current_file, speeds, etc.
+        """
+        return {
+            'current_file': self.current_file,
+            'current_speed_mbps': self.current_speed_mbps,
+            'avg_speed_mbps': self.avg_speed_mbps,
+            'items_per_sec': self.items_per_sec,
+            'avg_items_per_sec': self.avg_items_per_sec,
+            'copied_count': self.copied_count,
+            'copied_logical_bytes': self.copied_logical_bytes,
+            'copied_physical_bytes': self.copied_physical_bytes,
+            'last_update': self.last_update,
+            'is_thinning': self.is_thinning,
+        }
 
     def get_recent_entries(self, count: int = 10) -> List[Dict[str, Any]]:
         """
@@ -223,12 +378,11 @@ class LogStreamer:
 
             # Color based on type
             type_colors = {
-                'starting': 'green',
+                'progress': 'cyan',
                 'completed': 'bold green',
-                'failed': 'bold red',
-                'error': 'red',
+                'error': 'bold red',
                 'thinning': 'yellow',
-                'copied': 'cyan',
+                'lock_state': 'dim',
             }
             color = type_colors.get(entry['type'], 'dim')
 
@@ -307,15 +461,57 @@ def create_progress_bar(percent: float, width: int = 40) -> Text:
     return text
 
 
+def truncate_path(path: str, max_length: int = 50) -> str:
+    """
+    Truncate a file path intelligently, keeping the filename visible.
+
+    Args:
+        path: Full file path
+        max_length: Maximum length for display
+
+    Returns:
+        Truncated path with ellipsis if needed
+    """
+    if len(path) <= max_length:
+        return path
+
+    # Try to keep the filename and some parent context
+    parts = path.split('/')
+    filename = parts[-1] if parts else path
+
+    if len(filename) >= max_length - 3:
+        return '...' + filename[-(max_length - 3):]
+
+    # Build path from end until we hit max length
+    result = filename
+    for part in reversed(parts[:-1]):
+        candidate = part + '/' + result
+        if len(candidate) + 3 > max_length:
+            return '.../' + result
+        result = candidate
+
+    return result
+
+
 def create_dashboard(
     status: Optional[Dict[str, Any]],
     dest_info: Optional[Dict[str, Any]],
     speed: float,
     eta_seconds: float,
-    start_time: Optional[datetime]
+    start_time: Optional[datetime],
+    log_metrics: Optional[Dict[str, Any]] = None
 ) -> Panel:
-    """Create the main dashboard panel."""
+    """
+    Create the main dashboard panel.
 
+    Args:
+        status: tmutil status data
+        dest_info: tmutil destinationinfo data
+        speed: Calculated speed in bytes/sec
+        eta_seconds: Calculated ETA in seconds
+        start_time: When backup started
+        log_metrics: Optional metrics from LogStreamer for enhanced display
+    """
     layout = Layout()
     console = Console()
 
@@ -385,12 +581,28 @@ def create_dashboard(
 
         content.add_row("", "")  # Spacer
 
-        # Speed (our calculation)
-        if speed > 0:
+        # Speed - prefer log metrics if available (more accurate real-time data)
+        if log_metrics and log_metrics.get('current_speed_mbps', 0) > 0:
+            current_speed = log_metrics['current_speed_mbps']
+            avg_speed = log_metrics.get('avg_speed_mbps', 0)
+            speed_text = f"{current_speed:.1f} MB/s"
+            if avg_speed > 0:
+                speed_text += f" [dim](avg: {avg_speed:.1f} MB/s)[/dim]"
+            content.add_row("Speed", f"[bold green]{speed_text}[/bold green]")
+        elif speed > 0:
             speed_text = f"{format_bytes(int(speed))}/s"
             content.add_row("Speed", f"[bold green]{speed_text}[/bold green]")
         else:
             content.add_row("Speed", "[dim]Calculating...[/dim]")
+
+        # Items/sec from log metrics
+        if log_metrics and log_metrics.get('items_per_sec', 0) > 0:
+            items_sec = log_metrics['items_per_sec']
+            avg_items = log_metrics.get('avg_items_per_sec', 0)
+            items_text = f"{items_sec:.0f} items/s"
+            if avg_items > 0:
+                items_text += f" [dim](avg: {avg_items:.0f})[/dim]"
+            content.add_row("Throughput", f"[green]{items_text}[/green]")
 
         # ETA (prefer Apple's TimeRemaining, fall back to our calculation)
         if time_remaining > 0:
@@ -406,6 +618,12 @@ def create_dashboard(
         if start_time:
             elapsed = (datetime.now() - start_time).total_seconds()
             content.add_row("Elapsed", f"[dim]{format_duration(elapsed)}[/dim]")
+
+        # Current file from log metrics
+        if log_metrics and log_metrics.get('current_file'):
+            current_file = truncate_path(log_metrics['current_file'], 55)
+            content.add_row("", "")  # Spacer
+            content.add_row("Current", f"[dim italic]{current_file}[/dim italic]")
 
     elif running:
         # Show changed item count during FindingChanges phase
@@ -592,11 +810,10 @@ def main():
     start_time = None
     was_running = False
 
-    # Initialize log streamer if verbose or logs-only mode
-    log_streamer = None
-    if args.verbose or args.logs_only:
-        log_streamer = LogStreamer()
-        log_streamer.start()
+    # Initialize log streamer - always start it to get enhanced metrics
+    # Even in non-verbose mode, we use log data for speed/current file
+    log_streamer = LogStreamer()
+    log_streamer.start()
 
     # Determine display mode
     if args.logs_only:
@@ -604,7 +821,7 @@ def main():
     elif args.verbose:
         mode_text = "Dashboard + Logs"
     else:
-        mode_text = "Dashboard"
+        mode_text = "Dashboard (Enhanced)"
 
     console.print(f"[bold blue]Starting Time Machine Monitor ({mode_text})...[/bold blue]\n")
 
@@ -651,18 +868,25 @@ def main():
                     if bytes_remaining > 0:
                         eta_seconds = bytes_remaining / speed
 
+                # Get log metrics for enhanced display
+                log_metrics = log_streamer.get_metrics()
+
                 # Create display based on mode
                 if args.logs_only:
                     # Show only log panel
                     display = create_log_panel(log_streamer, max_lines=30)
                 elif args.verbose:
                     # Show dashboard and log panel combined
-                    dashboard = create_dashboard(status, dest_info, speed, eta_seconds, start_time)
+                    dashboard = create_dashboard(
+                        status, dest_info, speed, eta_seconds, start_time, log_metrics
+                    )
                     log_panel = create_log_panel(log_streamer, max_lines=10)
                     display = create_combined_display(dashboard, log_panel)
                 else:
-                    # Standard dashboard only
-                    display = create_dashboard(status, dest_info, speed, eta_seconds, start_time)
+                    # Standard dashboard with enhanced metrics from logs
+                    display = create_dashboard(
+                        status, dest_info, speed, eta_seconds, start_time, log_metrics
+                    )
 
                 live.update(display)
                 time.sleep(1)
@@ -671,8 +895,7 @@ def main():
         console.print("\n[dim]Monitor stopped.[/dim]")
     finally:
         # Clean up log streamer
-        if log_streamer:
-            log_streamer.stop()
+        log_streamer.stop()
         sys.exit(0)
 
 
